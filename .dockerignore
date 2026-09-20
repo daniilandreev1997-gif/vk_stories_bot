@@ -1,0 +1,48 @@
+# ── Секреты ─────────────────────────────────────
+.env
+.env.local
+*.env
+
+# ── Python ──────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.venv/
+venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# ── Данные и логи ───────────────────────────────
+database/
+logs/
+*.log
+
+# ── IDE / OS ────────────────────────────────────
+.idea/
+.vscode/
+.git/
+.gitignore
+.DS_Store
+Thumbs.db
+
+# ── Docker / CI ─────────────────────────────────
+Dockerfile
+.dockerignore
+docker-compose.yml
+docker-compose.*.yml
+
+# ── Roo / workspace ─────────────────────────────
+my-roocode-workspace-main/
+.roomodes
+.roomodes.backup-*
+
+# ── Git ─────────────────────────────────────────
+.git/
+.gitignore
+
+# ── Документация и скрипты развертывания ────────
+deploy/
+*.md
+LICENSE

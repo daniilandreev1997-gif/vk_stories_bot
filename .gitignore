@@ -1,0 +1,28 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Данные и логи
+database/
+logs/
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Roo workspace (не публиковать)
+my-roocode-workspace-main/
+.roomodes
+.roomodes.backup-*
+
+# Docker artefacts (опционально)
+# Dockerfile и .dockerignore включены в репозиторий намеренно

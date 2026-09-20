@@ -1,0 +1,22 @@
+[Unit]
+Description=VK Stories & TikTok Monitor Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Укажите путь к проекту и пользователя
+WorkingDirectory=/opt/vk_stories_bot
+User=vkbot
+Group=vkbot
+ExecStart=/opt/vk_stories_bot/.venv/bin/python /opt/vk_stories_bot/main.py
+Restart=on-failure
+RestartSec=10
+# Ограничения безопасности
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
