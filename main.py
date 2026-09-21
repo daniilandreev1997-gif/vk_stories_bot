@@ -1,6 +1,7 @@
 """Точка входа: запуск Telegram-бота с фоновым мониторингом ВК и TikTok."""
 import asyncio
 import logging
+import signal
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -47,12 +48,12 @@ async def main():
     # Плановое завершение
     stop_event = asyncio.Event()
 
-    async def _shutdown(sig: str):
+    async def _shutdown(sig):
         logger.info("Получен сигнал %s, завершаю работу…", sig)
         stop_event.set()
 
     loop = asyncio.get_running_loop()
-    for sig in ("SIGINT", "SIGTERM"):
+    for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(_shutdown(s)))
         except NotImplementedError:

@@ -19,7 +19,7 @@ class Config:
     BASE_DIR: Path = BASE_DIR
 
     # Telegram
-    TG_BOT_TOKEN: str = os.getenv("TG_BOT_TOKEN", "")
+    TG_BOT_TOKEN: str = os.getenv("BOT_TOKEN", "") or os.getenv("TG_BOT_TOKEN", "")
     BOT_OWNER_ID: int = int(os.getenv("BOT_OWNER_ID", "0"))
 
     # VK
@@ -44,7 +44,7 @@ class Config:
         """Проверка обязательных настроек. Возвращает список ошибок."""
         errors = []
         if not cls.TG_BOT_TOKEN:
-            errors.append("TG_BOT_TOKEN не задан в .env")
+            errors.append("BOT_TOKEN не задан — установите переменную окружения BOT_TOKEN")
         if not cls.VK_API_TOKEN:
             logger.warning("VK_API_TOKEN не задан — мониторинг историй ВК будет недоступен")
         return errors
