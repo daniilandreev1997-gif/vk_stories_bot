@@ -3,6 +3,7 @@ import html
 import logging
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -136,6 +137,22 @@ def _effective_vk_token() -> str:
 
 def _has_vk_token() -> bool:
     return bool(_effective_vk_token())
+
+
+async def _ack_callback(
+    callback: CallbackQuery,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
+    """Acknowledge a callback without aborting on expiry."""
+    try:
+        await callback.answer(text, show_alert=show_alert)
+    except TelegramBadRequest as exc:
+        detail = exc.message.casefold()
+        if "query is too old" not in detail and "query id is invalid" not in detail:
+            raise
+        logger.debug("Telegram callback expired before acknowledgement")
 
 
 def _parse_interval_minutes(raw: str | None) -> int | None:
@@ -796,15 +813,25 @@ async def cb_vk_clear(callback: CallbackQuery):
 @router.callback_query(F.data == "vk_sync")
 async def cb_vk_sync(callback: CallbackQuery):
     if not _can_run_vk_api_for_callback(callback):
-        await callback.answer(DENIED_VK_API_TEXT, show_alert=True)
+        await _ack_callback(callback, DENIED_VK_API_TEXT, show_alert=True)
         return
     if not _has_vk_token():
-        await callback.answer(NO_VK_TOKEN_TEXT, show_alert=True)
+        await _ack_callback(callback, NO_VK_TOKEN_TEXT, show_alert=True)
         return
-    await callback.message.edit_text("⏳ Проверяю ВК…")
-    await _run_vk_check(callback.from_user.id)
-    await callback.message.edit_text("✅ Проверка ВК завершена.", reply_markup=get_vk_menu_keyboard())
-    await callback.answer()
+    # Acknowledge before the VK pass, which may outlive the callback query.
+    await _ack_callback(callback)
+    try:
+        await callback.message.edit_text("⏳ Проверяю ВК…")
+        await _run_vk_check(callback.from_user.id)
+    except Exception:  # noqa: BLE001
+        logger.exception("Не удалось выполнить проверку ВК по кнопке")
+        result = "❌ Не удалось выполнить проверку ВК. Попробуйте позже."
+    else:
+        result = "✅ Проверка ВК завершена."
+    try:
+        await callback.message.edit_text(result, reply_markup=get_vk_menu_keyboard())
+    except TelegramBadRequest:
+        logger.warning("Не удалось обновить сообщение о результате проверки ВК")
 
 
 @router.callback_query(F.data == "back_to_vk")
@@ -856,12 +883,12 @@ async def cb_tt_clear(callback: CallbackQuery):
 
 @router.callback_query(F.data == "tt_sync")
 async def cb_tt_sync(callback: CallbackQuery):
+    await _ack_callback(callback)
     await callback.message.edit_text("⏳ Проверяю TikTok…")
     users = await db.get_tracked_tiktok(callback.from_user.id)
     for item in users:
         await monitor._check_tiktok_for_user(callback.from_user.id, item)  # noqa: SLF001
     await callback.message.edit_text("✅ Проверка TikTok завершена.", reply_markup=get_tiktok_menu_keyboard())
-    await callback.answer()
 
 
 @router.callback_query(F.data == "back_to_tiktok")

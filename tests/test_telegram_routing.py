@@ -20,6 +20,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 from aiogram.types import (
@@ -57,11 +58,19 @@ class FakeSession(BaseSession):
     def __init__(self) -> None:
         super().__init__()
         self.methods: list[object] = []
+        # Set to True to make the next AnswerCallbackQuery fail the way
+        # Telegram does for an expired callback query.
+        self.reject_stale_ack = False
 
     async def close(self) -> None:
         pass
 
     async def make_request(self, bot, method, timeout=None):
+        if type(method).__name__ == "AnswerCallbackQuery" and self.reject_stale_ack:
+            self.methods.append(method)
+            raise TelegramBadRequest(
+                method, "Bad Request: query is too old and response timeout expired or query ID is invalid"
+            )
         self.methods.append(method)
         if type(method).__name__ == "GetMe":
             return User(
@@ -91,11 +100,21 @@ class FakeMonitor:
         self.vk_client = FakeVKClient()
         self.tiktok_client = None
         self.reload_calls = 0
+        self.checked_users: list[int] = []
+        self.check_error: Exception | None = None
+        self.before_check = None
 
     async def reload_vk_settings(self) -> None:
         self.reload_calls += 1
         token, _ = await self.db.get_vk_settings()
         self.vk_client.token = token or ""
+
+    async def _check_vk_for_user(self, tg_user_id, item):
+        if self.before_check is not None:
+            await self.before_check()
+        self.checked_users.append(tg_user_id)
+        if self.check_error is not None:
+            raise self.check_error
 
 
 class Harness:
@@ -410,7 +429,6 @@ async def test_callback_without_message_cannot_enter_token_input(harness):
     # context. The owner check must fail closed instead of raising.
     result = await harness.feed_callback("settings_token", with_message=False)
     assert result is not UNHANDLED
-
     assert harness.session.named("EditMessageText") == []
     denied = harness.session.named("AnswerCallbackQuery")[-1]
     assert denied.show_alert is True
@@ -422,3 +440,133 @@ async def test_callback_without_message_cannot_enter_token_input(harness):
     assert harness.session.named("DeleteMessage") == []
     assert (await harness.db.get_vk_settings())[0] is None
     assert harness.monitor.reload_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# vk_sync callback: acknowledge before the slow VK pass
+# ---------------------------------------------------------------------------
+
+async def _seed_tracked_user(harness) -> None:
+    await harness.db.add_tracked_user(OWNER_ID, 1, "durov")
+
+
+def _enable_vk_token(harness) -> None:
+    """Give the handler a valid effective VK token so it proceeds to sync."""
+    harness.monitor.vk_client.token = SECRET_VK_TOKEN
+
+
+def _method_order(session, *names: str) -> list[str]:
+    """Return the recorded Bot API calls, keeping only the named ones."""
+    return [
+        type(method).__name__
+        for method in session.methods
+        if type(method).__name__ in names
+    ]
+
+
+@pytest.mark.asyncio
+async def test_vk_sync_acknowledges_before_slow_vk_check(harness):
+    _require_callback(keyboards.get_vk_menu_keyboard(), "vk_sync")
+    await _seed_tracked_user(harness)
+    _enable_vk_token(harness)
+
+    async def slow_check() -> None:
+        # By the time the VK pass starts the callback must already be
+        # acknowledged, otherwise Telegram rejects the late answer().
+        assert harness.session.named("AnswerCallbackQuery"), "ack must precede VK check"
+
+    harness.monitor.before_check = slow_check
+
+    result = await harness.feed_callback("vk_sync")
+    assert result is not UNHANDLED
+
+    order = _method_order(harness.session, "AnswerCallbackQuery", "EditMessageText")
+    assert order[0] == "AnswerCallbackQuery", order
+    assert order[1:] == ["EditMessageText", "EditMessageText"], order
+    answers = harness.session.named("AnswerCallbackQuery")
+    assert len(answers) == 1
+    assert not answers[0].show_alert
+    assert harness.monitor.checked_users == [OWNER_ID]
+    # The final status edit is the last Telegram call, after the VK pass.
+    final = harness.session.named("EditMessageText")[-1]
+    assert "завершена" in final.text
+
+
+@pytest.mark.asyncio
+async def test_vk_sync_survives_stale_callback_ack(harness):
+    _require_callback(keyboards.get_vk_menu_keyboard(), "vk_sync")
+    await _seed_tracked_user(harness)
+    _enable_vk_token(harness)
+    harness.session.reject_stale_ack = True
+
+    result = await harness.feed_callback("vk_sync")
+
+    # A rejected (expired) acknowledgement must not abort the sync: the VK
+    # check still runs and the message still gets its final status update.
+    assert result is not UNHANDLED
+    assert harness.session.named("AnswerCallbackQuery")
+    assert harness.monitor.checked_users == [OWNER_ID]
+    final = harness.session.named("EditMessageText")[-1]
+    assert "завершена" in final.text
+
+
+@pytest.mark.asyncio
+async def test_vk_sync_reports_failure_without_late_ack(harness):
+    _require_callback(keyboards.get_vk_menu_keyboard(), "vk_sync")
+    await _seed_tracked_user(harness)
+    _enable_vk_token(harness)
+    harness.monitor.check_error = RuntimeError("VK down")
+
+    result = await harness.feed_callback("vk_sync")
+
+    assert result is not UNHANDLED
+    # Exactly one ack, sent before the failing work; no second late ack.
+    assert len(harness.session.named("AnswerCallbackQuery")) == 1
+    assert harness.monitor.checked_users == [OWNER_ID]
+    last = harness.session.named("EditMessageText")[-1]
+    assert "Не удалось" in last.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_id", "chat_id", "chat_type"),
+    [
+        pytest.param(NON_OWNER_ID, NON_OWNER_ID, "private", id="non-owner"),
+        pytest.param(OWNER_ID, GROUP_CHAT_ID, "group", id="owner-group"),
+    ],
+)
+async def test_vk_sync_stays_owner_only(harness, user_id, chat_id, chat_type):
+    await _seed_tracked_user(harness)
+    _enable_vk_token(harness)
+
+    await harness.feed_callback(
+        "vk_sync", user_id=user_id, chat_id=chat_id, chat_type=chat_type
+    )
+
+    assert harness.monitor.checked_users == []
+    assert harness.session.named("EditMessageText") == []
+    denied = harness.session.named("AnswerCallbackQuery")
+    assert len(denied) == 1
+    assert denied[0].show_alert is True
+
+
+@pytest.mark.asyncio
+async def test_vk_sync_without_token_acks_and_skips_work(harness):
+    await _seed_tracked_user(harness)
+
+    await harness.feed_callback("vk_sync")
+
+    assert harness.monitor.checked_users == []
+    assert harness.session.named("EditMessageText") == []
+    answers = harness.session.named("AnswerCallbackQuery")
+    assert len(answers) == 1
+    assert answers[0].show_alert is True
+    assert answers[0].text and "токен" in answers[0].text.lower()
+
+
+@pytest.mark.asyncio
+async def test_tiktok_sync_acknowledges_before_editing(harness):
+    await harness.feed_callback("tt_sync")
+    assert _method_order(harness.session, "AnswerCallbackQuery", "EditMessageText") == [
+        "AnswerCallbackQuery", "EditMessageText", "EditMessageText",
+    ]
