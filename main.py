@@ -6,7 +6,7 @@ import signal
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 
 from bot.handlers import router, setup_deps
 from core.config import Config
@@ -37,13 +37,13 @@ async def main():
         token=Config.TG_BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
     dp.include_router(router)
 
     # Фоновый монитор (ВК + TikTok)
     monitor = StoriesMonitor(bot=bot, db=db)
     setup_deps(db, monitor)
-    monitor.start()
+    monitor_started = False
 
     # Плановое завершение
     stop_event = asyncio.Event()
@@ -61,6 +61,9 @@ async def main():
             break
 
     try:
+        await monitor.reload_vk_settings()
+        monitor.start()
+        monitor_started = True
         # Сброс старого webhook (если был) и запуск long polling
         await bot.delete_webhook(drop_pending_updates=True)
         poll_task = asyncio.create_task(
@@ -75,9 +78,12 @@ async def main():
     except (KeyboardInterrupt, SystemExit):
         logger.info("Остановка по команде пользователя…")
     except Exception:  # noqa: BLE001
+        if not monitor_started:
+            raise
         logger.exception("Критическая ошибка при работе бота")
     finally:
-        monitor.stop()
+        if monitor_started:
+            monitor.stop()
         await db.close()
         await bot.session.close()
         logger.info("Бот остановлен")

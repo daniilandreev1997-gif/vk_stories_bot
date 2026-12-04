@@ -23,10 +23,30 @@ from core.config import Config
 from core.database import Database
 from core.media_downloader import MAX_FILE_SIZE, MediaDownloader
 from core.tiktok_client import TikTokClient
-from core.vk_client import VKClient
+from core.vk_client import VKClient, PROFILE_FIELDS
+from core.vk_posts import check_vk_posts
 from utils.helpers import format_dt
 
 logger = logging.getLogger(__name__)
+
+# Human labels for the only profile fields we track.
+PROFILE_LABELS = {
+    "first_name": "Имя",
+    "last_name": "Фамилия",
+    "screen_name": "Никнейм",
+    "status": "Статус",
+    "about": "О себе",
+    "activities": "Деятельность",
+}
+
+# Story audience labels. VK exposes no authoritative audience field, so only
+# values that the API actually returned may be shown; everything else is
+# reported as unknown rather than guessed from access/privacy flags.
+AUDIENCE_LABELS = {
+    "public": "публичная",
+    "friends": "только друзья",
+}
+UNKNOWN_AUDIENCE_LABEL = "неизвестно"
 
 
 class StoriesMonitor:
@@ -40,6 +60,41 @@ class StoriesMonitor:
         self.downloader = MediaDownloader()
         self.scheduler = AsyncIOScheduler()
         self._semaphore = asyncio.Semaphore(4)  # ограничение параллельных отправок
+        self._vk_interval = Config.VK_MONITOR_INTERVAL
+        self._check_locks: dict[tuple[int, int], asyncio.Lock] = {}
+
+    @property
+    def vk(self) -> VKClient:
+        """The live VK client (alias used by handlers/settings code)."""
+        return self.vk_client
+
+    # ---------- Настройки ----------
+
+    async def reload_vk_settings(self):
+        """Apply persisted VK settings, falling back to Config values.
+
+        Safe to call before ``start()``: the job is only rescheduled when the
+        scheduler is already running. The token is never logged.
+        """
+        token, interval = await self.db.get_vk_settings()
+        effective_token = (token or Config.VK_API_TOKEN or "").strip()
+        effective_interval = interval or int(Config.VK_MONITOR_INTERVAL or 15)
+        # APScheduler rejects a zero/negative interval; never trust env input.
+        effective_interval = max(1, effective_interval)
+
+        self.vk_client.token = effective_token
+        self._vk_interval = effective_interval
+
+        if getattr(self.scheduler, "running", False):
+            self.scheduler.reschedule_job(
+                "vk_stories", trigger="interval", minutes=effective_interval
+            )
+
+        logger.info(
+            "VK-настройки применены: токен %s, интервал %d мин",
+            "задан" if effective_token else "не задан",
+            effective_interval,
+        )
 
     # ---------- Запуск / остановка ----------
 
@@ -47,7 +102,7 @@ class StoriesMonitor:
         self.scheduler.add_job(
             self.check_vk_stories,
             "interval",
-            minutes=Config.VK_MONITOR_INTERVAL,
+            minutes=self._vk_interval,
             id="vk_stories",
             max_instances=1,
             coalesce=True,
@@ -63,41 +118,211 @@ class StoriesMonitor:
         self.scheduler.start()
         logger.info(
             "Монитор запущен: ВК каждые %d мин, TikTok каждые %d мин",
-            Config.VK_MONITOR_INTERVAL,
+            self._vk_interval,
             Config.TIKTOK_MONITOR_INTERVAL,
         )
 
     def stop(self):
         self.scheduler.shutdown(wait=False)
 
-    # ---------- Проверка историй ВК ----------
+    # ---------- Проверка историй и профиля ВК ----------
+
+    @staticmethod
+    def _is_owner(tg_user_id: int) -> bool:
+        """VK access is owner-only; BOT_OWNER_ID=0 fails closed."""
+        owner_id = int(Config.BOT_OWNER_ID or 0)
+        return owner_id > 0 and int(tg_user_id) == owner_id
+
+    def _has_vk_token(self) -> bool:
+        return bool((getattr(self.vk_client, "token", "") or "").strip())
+
+    def _lock_for(self, tg_user_id: int, tracked_id: int) -> asyncio.Lock:
+        """One lock per tracked subscription: serializes check+delivery."""
+        key = (int(tg_user_id), int(tracked_id))
+        lock = self._check_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._check_locks[key] = lock
+        return lock
 
     async def check_vk_stories(self):
         """Проверить новые истории ВК у всех подписчиков бота."""
+        if not self._has_vk_token():
+            logger.debug("Проверка ВК пропущена: токен не задан")
+            return
         try:
             users = await self.db.get_all_users()
             for user in users:
                 tg_user_id = user["id"]
+                if not self._is_owner(tg_user_id):
+                    continue
                 tracked = await self.db.get_tracked_users(tg_user_id)
                 for item in tracked:
-                    await self._check_vk_for_user(tg_user_id, item)
+                    try:
+                        await self._check_vk_for_user(tg_user_id, item)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Ошибка проверки ВК для %s: %s",
+                            item.get("vk_username") or item.get("vk_user_id"),
+                            type(exc).__name__,
+                        )
         except Exception as exc:  # noqa: BLE001
             logger.exception("Ошибка в цикле проверки ВК: %s", exc)
 
     async def _check_vk_for_user(self, tg_user_id: int, tracked: dict):
-        vk_user_id = tracked["vk_user_id"]
-        username = tracked["vk_username"] or str(vk_user_id)
-        stories = await asyncio.to_thread(self.vk_client.get_stories, vk_user_id)
-        if stories:
-            logger.info("ВК %s: активных историй %d", username, len(stories))
+        if not self._is_owner(tg_user_id):
+            return
+        if tracked.get("tg_user_id") not in (None, tg_user_id):
+            return
+        if not self._has_vk_token():
+            return
 
-        for story in stories:
-            story_id = story["id"]
-            if await self.db.has_viewed_story(tg_user_id, vk_user_id, story_id):
+        tracked_id = tracked.get("id", 0)
+        async with self._lock_for(tg_user_id, tracked_id):
+            vk_user_id = tracked["vk_user_id"]
+            username = tracked["vk_username"] or str(vk_user_id)
+
+            # Profile and wall failures must not block story delivery.
+            try:
+                await self._check_vk_profile(
+                    tg_user_id, tracked, vk_user_id, username
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Ошибка проверки профиля ВК %s: %s", username, type(exc).__name__
+                )
+
+            stories = await asyncio.to_thread(self.vk_client.get_stories, vk_user_id)
+            if stories:
+                logger.info("ВК %s: активных историй %d", username, len(stories))
+
+            for story in stories:
+                story_id = story["id"]
+                if await self.db.has_viewed_story(tg_user_id, vk_user_id, story_id):
+                    continue
+                sent = await self._send_vk_story(tg_user_id, username, story)
+                if sent:
+                    await self.db.mark_story_viewed(tg_user_id, vk_user_id, story_id)
+
+            try:
+                await check_vk_posts(
+                    self.bot, self.db, self.vk_client, tg_user_id, tracked
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Ошибка проверки стены ВК %s: %s", username, type(exc).__name__
+                )
+
+    async def _check_vk_profile(
+        self, tg_user_id: int, tracked: dict, vk_user_id: int, username: str
+    ):
+        """Track safe profile fields; baseline is silent, changes are sent."""
+        tracked_id = tracked.get("id")
+        if not tracked_id:
+            # Without the tracked row id there is no per-subscription key to
+            # persist a baseline against; skip rather than collide on 0.
+            return
+        profile = await asyncio.to_thread(self.vk_client.get_user_profile, vk_user_id)
+        if profile is None:
+            # Failed or incomplete request: keep the previous baseline.
+            return
+
+        # Only the safe field set is ever considered.
+        profile = {
+            key: profile[key]
+            for key in PROFILE_FIELDS
+            if key in profile and isinstance(profile[key], str)
+        }
+        if not profile:
+            return
+
+        snapshot = await self.db.get_vk_profile_snapshot(tg_user_id, vk_user_id)
+        if snapshot is None:
+            await self._save_profile_snapshot(tg_user_id, tracked, vk_user_id, profile, [])
+            return
+
+        previous = snapshot["fields"]
+        hidden_before = set(snapshot.get("hidden") or [])
+
+        # Fields the API stopped returning may be hidden by privacy, not
+        # removed. Keep their last known value but suppress any notification
+        # when they become visible again, so hidden data is never disclosed.
+        missing = [key for key in previous if key not in profile]
+        reappeared = {key for key in profile if key in hidden_before}
+        hidden_after = (hidden_before - set(profile)) | set(missing)
+
+        comparable = {key: value for key, value in profile.items() if key not in reappeared}
+        lines = self._profile_change_lines(previous, comparable)
+        merged = {**previous, **profile}
+        if not lines:
+            await self._save_profile_snapshot(
+                tg_user_id, tracked, vk_user_id, merged, sorted(hidden_after)
+            )
+            return
+
+        text = (
+            f"👤 <b>Изменения профиля</b> — {html.escape(str(username))}\n"
+            + "\n".join(lines)
+        )
+        try:
+            await self.bot.send_message(chat_id=tg_user_id, text=text)
+        except Exception as exc:  # noqa: BLE001
+            # Do not advance the baseline: retry on the next cycle.
+            logger.warning(
+                "Не удалось отправить изменения профиля ВК %s: %s",
+                username, type(exc).__name__,
+            )
+            return
+
+        await self._save_profile_snapshot(
+            tg_user_id, tracked, vk_user_id, merged, sorted(hidden_after)
+        )
+
+    async def _save_profile_snapshot(
+        self,
+        tg_user_id: int,
+        tracked: dict,
+        vk_user_id: int,
+        profile: dict,
+        hidden: list[str],
+    ):
+        await self.db.set_vk_profile_snapshot(
+            tracked.get("id", 0), tg_user_id, vk_user_id, profile, hidden
+        )
+
+    @staticmethod
+    def _profile_change_lines(previous: dict, current: dict) -> list[str]:
+        """Human-readable changes for fields present in the new snapshot.
+
+        Only fields already present in the previous baseline can produce a
+        notice: a field appearing for the first time may have been hidden by
+        privacy rather than edited, so it is recorded silently. Fields
+        omitted by the API are not in ``current`` and are never reported as
+        removed. A present empty string is a real clear.
+        """
+        lines: list[str] = []
+        for key in PROFILE_FIELDS:
+            if key not in current:
                 continue
-            sent = await self._send_vk_story(tg_user_id, username, story)
-            if sent:
-                await self.db.mark_story_viewed(tg_user_id, vk_user_id, story_id)
+            old = previous.get(key)
+            new = current[key]
+            if old is None or old == new:
+                continue
+            label = PROFILE_LABELS.get(key, key)
+            if not new:
+                lines.append(f"• {label}: удалено (было: {html.escape(str(old))})")
+            else:
+                lines.append(
+                    f"• {label}: {html.escape(str(old))} → {html.escape(str(new))}"
+                )
+        return lines
+
+    def _story_audience_label(self, story: dict) -> str:
+        """Only trust an explicit, authoritative audience value."""
+        value = story.get("audience")
+        if isinstance(value, str):
+            return AUDIENCE_LABELS.get(value, UNKNOWN_AUDIENCE_LABEL)
+        return UNKNOWN_AUDIENCE_LABEL
 
     async def _send_vk_story(self, tg_user_id: int, username: str, story: dict) -> bool:
         """Отправить историю ВК. True — доставлено (файлом/фото/ссылкой).
@@ -107,10 +332,14 @@ class StoriesMonitor:
         """
         async with self._semaphore:
             media_url = story.get("media_url") or ""
+            safe_username = html.escape(str(username))
+            audience = self._story_audience_label(story)
+            views = html.escape(str(story.get("replies", 0)))
             caption = (
-                f"📸 <b>Новая история</b> — {username}\n"
+                f"📸 <b>Новая история</b> — {safe_username}\n"
                 f"🕐 {format_dt(story.get('date'))}\n"
-                f"👀 Просмотров: {story.get('replies', 0)}"
+                f"👀 Просмотров: {views}\n"
+                f"🔒 Аудитория: {audience}"
             )
             is_video = story.get("type") == "video" or media_url.lower().endswith(
                 (".mp4", ".webm", ".mov")

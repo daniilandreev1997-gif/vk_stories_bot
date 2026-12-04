@@ -1,7 +1,9 @@
 # ── Секреты ─────────────────────────────────────
 .env
-.env.local
+.env.*
 *.env
+**/.env
+**/.env.*
 
 # ── Python ──────────────────────────────────────
 __pycache__/
@@ -13,9 +15,15 @@ venv/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
+tests/
+requirements-dev.txt
 
 # ── Данные и логи ───────────────────────────────
 database/
+data/
+*.db
+*.db-*
+*.sqlite*
 logs/
 *.log
 
@@ -37,10 +45,6 @@ docker-compose.*.yml
 my-roocode-workspace-main/
 .roomodes
 .roomodes.backup-*
-
-# ── Git ─────────────────────────────────────────
-.git/
-.gitignore
 
 # ── Документация и скрипты развертывания ────────
 deploy/

@@ -15,6 +15,33 @@ def get_main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📊 Статус", callback_data="status"),
             InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
         ],
+        [
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings"),
+        ],
+    ])
+
+
+def get_settings_keyboard() -> InlineKeyboardMarkup:
+    """VK settings menu (owner in a private chat only)."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🔑 VK-токен", callback_data="settings_token"),
+        ],
+        [
+            InlineKeyboardButton(text="⏱️ Интервал ВК", callback_data="settings_interval"),
+        ],
+        [
+            InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_main"),
+        ],
+    ])
+
+
+def get_settings_back_keyboard() -> InlineKeyboardMarkup:
+    """Keyboard that returns to the settings menu."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🔙 Назад", callback_data="settings"),
+        ],
     ])
 
 

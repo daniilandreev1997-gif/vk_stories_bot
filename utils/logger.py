@@ -1,7 +1,7 @@
 """Настройка логирования."""
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
-from pathlib import Path
 
 # Windows-консоль по умолчанию использует cp1251 — переключаем на UTF-8,
 # чтобы кириллица в логах не превращалась в кракозябры
@@ -46,11 +46,17 @@ def setup_logger(name: str = "vk_stories_bot") -> logging.Logger:
     logger.addHandler(console)
 
     # Файловый лог
-    log_dir = Path(Config.BASE_DIR) / "logs"
-    log_dir.mkdir(exist_ok=True)
-    file_handler = logging.FileHandler(log_dir / "bot.log", encoding="utf-8")
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
+    file_handler = None
+    try:
+        log_dir = Config.LOG_DIR
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            log_dir / "bot.log", maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+    except OSError as exc:
+        logger.warning("File logging unavailable: %s", exc)
 
     # Хэндлеры на корневом логгере — чтобы логи aiogram/httpx тоже попадали
     # в консоль и bot.log (например, старт поллинга и ошибки сети)
@@ -58,7 +64,8 @@ def setup_logger(name: str = "vk_stories_bot") -> logging.Logger:
     if not any(isinstance(h, logging.FileHandler) for h in root_logger.handlers):
         root_logger.setLevel(logging.INFO)
         root_logger.addHandler(console)
-        root_logger.addHandler(file_handler)
+        if file_handler is not None:
+            root_logger.addHandler(file_handler)
     # Без дублирования нашего логгера
     logger.propagate = False
 

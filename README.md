@@ -44,7 +44,25 @@ cp .env.example .env              # затем вписать токены в .e
 python main.py
 ```
 
-Логи: `logs/bot.log`. Медиа (скачанные TikTok-видео): `database/media/`.
+Логи: `database/logs/bot.log`. Медиа (скачанные TikTok-видео): `database/media/`.
+
+## Bothost deployment
+
+1. Select the repository and [the branch you want to deploy](https://bothost.ru/docs/repository-branch-deploy), then enable **Use custom Dockerfile** under Additional settings. The Dockerfile runs `main.py` from the image, outside the platform's `/app` source mount.
+2. Enter the Telegram token in the Bothost creation form (Bothost injects `BOT_TOKEN`). Set `BOT_OWNER_ID` (your numeric Telegram user ID) in the environment. Do not commit credentials. With no VK token the bot can still start and monitor TikTok. Open **Настройки** in your private chat with the bot to set the VK token and polling interval, or use `VK_API_TOKEN` as a deployment default.
+3. Before upgrading an existing deployment, stop it and [back up and copy its SQLite database](https://bothost.ru/docs/database-storage) from the legacy `database/bot.db` into the persistent `data` directory. Take a consistent SQLite backup if a WAL is present. The new image uses `/app/data/bot.db` by default; set `DB_PATH` only if you use a different persistent path. If Bothost mounts an existing volume, check that the container user (`vkbot` in the custom image) can write to `/app/data` and the database file; the mount can hide ownership set in the image.
+4. Rebuild and deploy. The bot uses Telegram long polling: do not run two containers with the same Telegram token, and no webhook domain or HTTP port is required. Check startup logs and send `/start`. If you copied an existing database, confirm your data is present before discarding the backup.
+
+VK monitoring and its settings are private to the configured Telegram owner because the VK token may see nonpublic content. Keep SQLite backups private: they contain the VK token if it was set through the bot. VK does not expose a story's audience reliably, so the bot displays it as unknown rather than guessing.
+
+The VK interval applies to stories, recent wall posts and profile changes. The first successful profile and wall checks establish a baseline without sending old updates; profile fields missing from the API are not treated as deleted. Wall checks cover the most recent 50 posts returned by VK on each run.
+
+## Tests
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -o asyncio_default_fixture_loop_scope=function
+```
 
 ## Запуск на сервере (Linux + systemd)
 
